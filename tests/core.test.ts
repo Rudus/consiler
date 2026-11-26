@@ -54,7 +54,9 @@ import {
   wasSoft404HomepageRedirect,
 } from '../src/server/ai/webExtractor.js';
 import {
+  buildLowThinkingConfig,
   collectSeedShopUrls,
+  formatResearchFailureDiagnostics,
   replaceRedirectUrlsInText,
 } from '../src/server/ai/researchWorker.js';
 import {
@@ -874,4 +876,37 @@ test('buildTaskActionRow renders contextual calendar button within Discord 5-but
   assert.equal(removeJson.label, 'Usuń z kalendarza');
 
   deleteTask(task.id);
+});
+
+test('researchWorker helpers: buildLowThinkingConfig and formatResearchFailureDiagnostics', () => {
+  assert.deepEqual(buildLowThinkingConfig('gemini-3.8-flash'), {
+    thinkingLevel: 'LOW',
+  });
+  assert.deepEqual(buildLowThinkingConfig('gemini-2.5-flash'), {
+    thinkingBudget: 1024,
+  });
+  assert.equal(buildLowThinkingConfig('gemini-2.0-flash'), undefined);
+
+  const timeoutDiag = formatResearchFailureDiagnostics(
+    new Error('{"error":{"code":504,"message":"Deadline expired","status":"DEADLINE_EXCEEDED"}}'),
+    'Kupić 4 książki'
+  );
+  assert.equal(timeoutDiag.kind, 'TIMEOUT');
+  assert.ok(timeoutDiag.boardReport.includes('za dużo produktów'));
+  assert.ok(timeoutDiag.boardReport.includes('rozbij to na mniejsze zadania'));
+  assert.ok(timeoutDiag.discordMessage.includes('rozbij to na mniejsze zadania'));
+
+  const rateDiag = formatResearchFailureDiagnostics(
+    new Error('429 RESOURCE_EXHAUSTED'),
+    'Test'
+  );
+  assert.equal(rateDiag.kind, 'RATE_LIMIT');
+
+  const apiDiag = formatResearchFailureDiagnostics(
+    new Error('Unexpected socket hang up'),
+    'Test'
+  );
+  assert.equal(apiDiag.kind, 'API_ERROR');
+  assert.ok(apiDiag.boardReport.includes('Unexpected socket hang up'));
+  assert.ok(apiDiag.discordMessage.includes('Unexpected socket hang up'));
 });

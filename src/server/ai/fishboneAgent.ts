@@ -542,7 +542,7 @@ export async function executeFishboneBoneAi(
           tools: [{ googleSearch: {} }],
         },
       },
-      50_000
+      95_000
     );
 
     let rawFinding =
@@ -652,7 +652,7 @@ ZASADY:
           },
         },
       },
-      30_000
+      45_000
     );
 
     const parsed = BoneArtifactsSchema.parse(

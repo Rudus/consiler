@@ -1,4 +1,4 @@
-import { Type, type Part } from '@google/genai';
+import { ThinkingLevel, Type, type Part } from '@google/genai';
 import { z } from 'zod';
 import { config } from '../config.js';
 import {
@@ -58,6 +58,88 @@ async function drainQueue(): Promise<void> {
   } finally {
     workerActive = false;
   }
+}
+
+export function buildLowThinkingConfig(
+  model: string
+): { thinkingLevel: ThinkingLevel } | { thinkingBudget: number } | undefined {
+  if (/gemini-3/i.test(model)) {
+    return { thinkingLevel: ThinkingLevel.LOW };
+  }
+  if (/gemini-2\.5/i.test(model)) {
+    return { thinkingBudget: 1024 };
+  }
+  return undefined;
+}
+
+export function formatResearchFailureDiagnostics(
+  err: unknown,
+  taskTitle: string
+): {
+  kind: 'TIMEOUT' | 'RATE_LIMIT' | 'API_ERROR';
+  boardReport: string;
+  discordMessage: string;
+} {
+  const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = rawMsg.toLowerCase();
+  const isTimeout =
+    rawMsg.includes('504') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('aborterror') ||
+    lower.includes('aborted') ||
+    (err instanceof Error && err.name === 'AbortError');
+
+  if (isTimeout) {
+    return {
+      kind: 'TIMEOUT',
+      boardReport: [
+        '⚠️ **Research przekroczył limit czasu API (504 / timeout).**',
+        '',
+        `**Dlaczego:** Zadanie *„${taskTitle}”* zawiera prawdopodobnie **za dużo produktów lub zbyt szeroki zakres naraz** dla jednego wyszukiwania w Google.`,
+        '',
+        '**Co możesz teraz zrobić:**',
+        '- Napisz w zakładce **Czat** (albo w wątku na Discordzie): **„rozbij to na mniejsze zadania”** — utworzę osobne zadania dla każdej pozycji i wykonam niezależny research po kolei.',
+        '- Albo zawęź zakres (np. do 1–2 pozycji) i uruchom **Research AI** ponownie.',
+      ].join('\n'),
+      discordMessage: [
+        '⚠️ **Research przekroczył limit czasu API (504 / timeout).**',
+        `Prawdopodobnie jest tu **za dużo produktów albo zbyt szeroki zakres naraz** dla jednego wyszukiwania (*„${taskTitle}”*).`,
+        '💬 Napisz tutaj w wątku np. **„rozbij to na mniejsze zadania”** — utworzę osobne karty dla każdej pozycji i puszczę niezależny research dla każdej z nich (albo zawęź prośbę do 1–2 pozycji).',
+      ].join('\n\n'),
+    };
+  }
+
+  const isRateLimit =
+    rawMsg.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota');
+
+  if (isRateLimit) {
+    return {
+      kind: 'RATE_LIMIT',
+      boardReport: [
+        '⚠️ **Przekroczono chwilowy limit zapytań Gemini API (429).**',
+        '',
+        'Odczekaj 1–2 minuty i kliknij **Research AI** ponownie. Jeśli zadanie ma wiele pozycji, możesz też napisać w czacie **„rozbij to na mniejsze zadania”**.',
+      ].join('\n'),
+      discordMessage:
+        '⚠️ **Chwilowy limit zapytań Gemini API (429).** Odczekaj 1–2 minuty i kliknij **🔍 Research**, żeby ponowić.',
+    };
+  }
+
+  const cleanDetail = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 220) || 'Nieznany błąd API';
+  return {
+    kind: 'API_ERROR',
+    boardReport: [
+      '⚠️ **Nie udało się ukończyć researchu w tle (błąd API/sieci).**',
+      '',
+      `**Szczegóły:** \`${cleanDetail}\``,
+      '',
+      'Możesz uruchomić **Research AI** ponownie albo napisać w czacie **„rozbij to na mniejsze zadania”**, jeśli zakres był bardzo szeroki.',
+    ].join('\n'),
+    discordMessage: `⚠️ **Nie udało się ukończyć researchu w tle** (\`${cleanDetail}\`). Możesz kliknąć **🔍 Research**, żeby ponowić, albo napisać **„rozbij to na mniejsze zadania”**.`,
+  };
 }
 
 function extractUrlsFromText(text: string): string[] {
@@ -157,11 +239,17 @@ async function executeBackgroundJob(job: QueueJob): Promise<void> {
     }
   } catch (err) {
     log.error('ResearchWorker', `Błąd dla zadania ${task.id}`, err);
+    const diag = formatResearchFailureDiagnostics(err, task.title);
+    const hasUsefulPrevReport =
+      Boolean(task.researchReport) &&
+      !task.researchReport!.trim().startsWith('⚠️');
+    const nextReport = hasUsefulPrevReport
+      ? `${diag.boardReport}\n\n---\n\n${task.researchReport}`
+      : diag.boardReport;
+
     const recovered = updateTask(task.id, {
       columnStatus: 'ready_inbox',
-      researchReport:
-        task.researchReport ||
-        '⚠️ Wystąpił problem podczas pracy agenta w tle. Spróbuj ponownie lub doprecyzuj pytanie w wątku.',
+      researchReport: nextReport,
     });
     if (recovered) {
       eventBus.broadcast('task:updated', recovered.id, recovered);
@@ -169,7 +257,7 @@ async function executeBackgroundJob(job: QueueJob): Promise<void> {
       await postTextToDiscordThread({
         task: recovered,
         author: 'assistant',
-        text: '⚠️ Nie udało się ukończyć researchu w tle (błąd sieci lub API). Możesz kliknąć **🔍 Research**, żeby spróbować ponownie.',
+        text: diag.discordMessage,
         recordInDb: true,
         withActionButtons: true,
       });
@@ -272,8 +360,8 @@ async function callResearchModelWithRetry(
     contents: Array<{ role: string; parts: Part[] }>;
     config: Record<string, unknown>;
   },
-  primaryTimeoutMs = 55_000,
-  fallbackTimeoutMs = 45_000
+  primaryTimeoutMs = 110_000,
+  fallbackTimeoutMs = 110_000
 ) {
   try {
     return await generateWithTimeout(tag, buildRequest(false), primaryTimeoutMs);
@@ -386,6 +474,8 @@ async function runResearchPass(
   const useSearch =
     task.backgroundTaskType === 'WEB_RESEARCH' || Boolean(extraInstruction);
 
+  const lowThinkingConfig = buildLowThinkingConfig(config.GEMINI_RESEARCH_MODEL);
+
   // STAGE 1: Initial search & draft (with lightweight retry on 504/timeout)
   const response = await callResearchModelWithRetry(
     `research-${task.id.slice(0, 8)}`,
@@ -396,17 +486,24 @@ async function runResearchPass(
           role: 'user',
           parts: [
             ...(lightweight ? [] : imageParts),
-            { text: buildContextText(lightweight) },
+            {
+              text: lightweight
+                ? `${buildContextText(true)}\n\nTRYB SZYBKI: ogranicz się do maksymalnie 1-2 najlepszych ofert na każdą pozycję i zwięzłego podsumowania.`
+                : buildContextText(false),
+            },
           ],
         },
       ],
       config: {
         systemInstruction: buildBackgroundWorkerPrompt(nowIso, config.TIMEZONE),
         tools: useSearch ? [{ googleSearch: {} }] : undefined,
+        ...(lightweight && lowThinkingConfig
+          ? { thinkingConfig: lowThinkingConfig }
+          : {}),
       },
     }),
-    55_000,
-    45_000
+    110_000,
+    110_000
   );
 
   let draftReport =
@@ -469,10 +566,13 @@ async function runResearchPass(
             config.TIMEZONE
           ),
           tools: [{ googleSearch: {} }],
+          ...(lightweight && lowThinkingConfig
+            ? { thinkingConfig: lowThinkingConfig }
+            : {}),
         },
       }),
-      55_000,
-      45_000
+      100_000,
+      100_000
     );
 
     const retryText = retryResponse.text?.trim();
@@ -539,10 +639,13 @@ ${JSON.stringify(verificationReport, null, 2)}`,
             nowIso,
             config.TIMEZONE
           ),
+          ...(lightweight && lowThinkingConfig
+            ? { thinkingConfig: lowThinkingConfig }
+            : {}),
         },
       }),
-      55_000,
-      45_000
+      90_000,
+      90_000
     );
 
     const auditedText = verifiedResponse.text?.trim();
@@ -664,7 +767,7 @@ ${report.slice(0, 10000)}`,
           },
         },
       },
-      30_000
+      45_000
     );
 
     const parsed = ExtractedArtifactsSchema.parse(

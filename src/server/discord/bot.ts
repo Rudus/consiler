@@ -105,8 +105,9 @@ async function handleButtonInteraction(
           '🖥️ Otworzono okno **Chromium (Chrome for Testing)** na komputerze z zachowanym koszykiem. Jeśli nie pojawiło się nad Operą/Discordem, kliknij ikonę Chromium na pasku zadań Windows.',
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Nie udało się otworzyć sesji.';
       await interaction.editReply({
-        content: `⚠️ ${err instanceof Error ? err.message : 'Nie udało się otworzyć sesji.'}`,
+        content: `⚠️ ${errMsg.slice(0, 1800)}`,
       });
     }
     return;
@@ -127,8 +128,9 @@ async function handleButtonInteraction(
             : '❌ Sesja zakupu anulowana.',
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Błąd aktualizacji sesji.';
       await interaction.editReply({
-        content: `⚠️ ${err instanceof Error ? err.message : 'Błąd aktualizacji sesji.'}`,
+        content: `⚠️ ${errMsg.slice(0, 1800)}`,
       });
     }
     return;
@@ -246,8 +248,9 @@ async function handleButtonInteraction(
         content: `🗑️ Usunięto wydarzenie **${updated.title}** z kalendarza „${config.GOOGLE_CALENDAR_NAME}”. Zadanie zostaje na tablicy.`,
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       await interaction.editReply({
-        content: `⚠️ Nie udało się usunąć z kalendarza: ${err instanceof Error ? err.message : String(err)}`,
+        content: `⚠️ Nie udało się usunąć z kalendarza: ${errMsg.slice(0, 1800)}`,
       });
     }
     return;
@@ -288,8 +291,9 @@ async function handleButtonInteraction(
         content: `🗓️ Dodano **${updated.title}** do kalendarza „${config.GOOGLE_CALENDAR_NAME}” (${when}).${updated.googleEventHtmlLink ? `\n🔗 [Otwórz w Google Calendar](${updated.googleEventHtmlLink})` : ''}`,
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       await interaction.editReply({
-        content: `⚠️ Nie udało się dodać do kalendarza: ${err instanceof Error ? err.message : String(err)}`,
+        content: `⚠️ Nie udało się dodać do kalendarza: ${errMsg.slice(0, 1800)}`,
       });
     }
   }

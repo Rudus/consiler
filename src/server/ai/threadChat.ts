@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   Type,
   type Content,
@@ -8,17 +9,22 @@ import { config } from '../config.js';
 import {
   addChecklistItems,
   addTaskArtifact,
+  addTaskMessage,
+  createTask,
   getTaskDetail,
   toggleChecklistItem,
   updateTask,
 } from '../db.js';
 import { eventBus } from '../events.js';
 import {
+  mirrorWebTaskToDiscord,
+  postTextToDiscordThread,
   refreshTaskEmbedOnDiscord,
   setDiscordThreadArchived,
 } from '../discord/bridge.js';
 import type {
   ArtifactType,
+  BackgroundTaskType,
   TaskColumn,
   TaskDetail,
   TaskPriority,
@@ -234,6 +240,50 @@ const THREAD_TOOLS: FunctionDeclaration[] = [
         toIso: { type: Type.STRING },
       },
       required: ['fromIso', 'toIso'],
+    },
+  },
+  {
+    name: 'split_into_tasks',
+    description:
+      'Rozbija bieżące zadanie na kilka osobnych, mniejszych zadań na tablicy (z własnymi wątkami na Discordzie i opcjonalnym osobnym researchiem w tle dla każdego z nich). Użyj, gdy zadanie ma zbyt wiele produktów lub użytkownik prosi o rozbicie na mniejsze zadania.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        items: {
+          type: Type.ARRAY,
+          description: 'Lista 1-8 mniejszych zadań do utworzenia.',
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              prompt: {
+                type: Type.STRING,
+                description:
+                  'Konkretna instrukcja / opis tego pod-zadania dla agenta lub użytkownika.',
+              },
+              backgroundTaskType: {
+                type: Type.STRING,
+                enum: ['WEB_RESEARCH', 'DRAFT_CONTENT', 'ACTION_PLAN', 'NONE'],
+                nullable: true,
+              },
+              priority: {
+                type: Type.STRING,
+                enum: ['low', 'medium', 'high', 'urgent'],
+                nullable: true,
+              },
+              category: { type: Type.STRING, nullable: true },
+            },
+            required: ['title', 'prompt'],
+          },
+        },
+        enqueueResearch: {
+          type: Type.BOOLEAN,
+          description:
+            'Czy od razu uruchomić pracę w tle (np. WEB_RESEARCH) dla utworzonych zadań (domyślnie true).',
+          nullable: true,
+        },
+      },
+      required: ['items'],
     },
   },
 ];
@@ -712,6 +762,121 @@ export async function runThreadAssistantTurn(
                 error: err instanceof Error ? err.message : String(err),
               };
             }
+          }
+        } else if (name === 'split_into_tasks') {
+          const rawItems = Array.isArray(args.items) ? args.items : [];
+          const enqueueResearch = args.enqueueResearch !== false;
+          const validItems = rawItems
+            .filter(
+              (x): x is Record<string, unknown> =>
+                Boolean(x) &&
+                typeof x === 'object' &&
+                typeof (x as Record<string, unknown>).title === 'string' &&
+                typeof (x as Record<string, unknown>).prompt === 'string'
+            )
+            .slice(0, 8);
+
+          if (validItems.length === 0) {
+            toolResult = {
+              ok: false,
+              error: 'Podaj przynajmniej jedno zadanie do wydzielenia.',
+            };
+          } else {
+            const createdList: Array<{
+              id: string;
+              title: string;
+              url: string;
+            }> = [];
+
+            for (const item of validItems) {
+              const childTitle = String(item.title).trim().slice(0, 120);
+              const childPrompt = String(item.prompt).trim();
+              if (!childTitle || !childPrompt) continue;
+
+              const rawBg = String(item.backgroundTaskType ?? '');
+              const bgType: BackgroundTaskType = (
+                ['WEB_RESEARCH', 'DRAFT_CONTENT', 'ACTION_PLAN', 'NONE'].includes(rawBg)
+                  ? rawBg
+                  : enqueueResearch
+                    ? 'WEB_RESEARCH'
+                    : 'NONE'
+              ) as BackgroundTaskType;
+              const shouldRunBg = enqueueResearch && bgType !== 'NONE';
+              const childPriority: TaskPriority = (
+                ['low', 'medium', 'high', 'urgent'].includes(String(item.priority ?? ''))
+                  ? String(item.priority)
+                  : task.priority
+              ) as TaskPriority;
+              const childCategory =
+                typeof item.category === 'string' && item.category.trim()
+                  ? item.category.trim().slice(0, 40)
+                  : task.category;
+
+              const childId = crypto.randomUUID();
+              let child = createTask({
+                id: childId,
+                title: childTitle,
+                userPrompt: `${childPrompt}\n\n(Wydzielono z zadania: ${task.title})`,
+                aiSummary: childPrompt.slice(0, 500),
+                aiReasoning: `Wydzielono automatycznie z zadania „${task.title}”.`,
+                columnStatus: shouldRunBg ? 'ai_processing' : 'ready_inbox',
+                priority: childPriority,
+                category: childCategory,
+                tags: task.tags,
+                backgroundTaskType: bgType,
+                backgroundPrompt: shouldRunBg ? childPrompt : null,
+              });
+
+              addTaskMessage({
+                taskId: child.id,
+                author: 'system',
+                source: 'system',
+                content: `🔀 Wydzielono z zadania **${task.title}** ([otwórz rodzica](${config.APP_BASE_URL}/?task=${task.id})).`,
+              });
+              child = getTaskDetail(child.id) ?? child;
+              eventBus.broadcast('task:created', child.id, child);
+              createdList.push({
+                id: child.id,
+                title: child.title,
+                url: `${config.APP_BASE_URL}/?task=${child.id}`,
+              });
+
+              const childSnapshot = child;
+              void (async () => {
+                const mirrored = await mirrorWebTaskToDiscord(childSnapshot);
+                if (mirrored.discordThreadId) {
+                  await postTextToDiscordThread({
+                    task: mirrored,
+                    author: 'assistant',
+                    text: `🔀 **Wydzielono z zadania:** ${task.title}\n📌 **Zakres:** ${childPrompt}${shouldRunBg ? '\n🤖 **Praca w tle:** Uruchamiam osobny research...' : ''}\n🔗 [Otwórz kartę na tablicy](${config.APP_BASE_URL}/?task=${mirrored.id})`,
+                    recordInDb: true,
+                  });
+                }
+                if (shouldRunBg) {
+                  enqueueBackgroundWork(mirrored.id);
+                }
+              })();
+            }
+
+            if (createdList.length > 0) {
+              addChecklistItems(
+                taskId,
+                createdList.map((c) => `Wydzielono: ${c.title}`)
+              );
+              const refreshedParent = getTaskDetail(taskId);
+              if (refreshedParent) {
+                task = refreshedParent;
+                eventBus.broadcast('task:updated', refreshedParent.id, refreshedParent);
+                await refreshTaskEmbedOnDiscord(refreshedParent);
+              }
+            }
+
+            toolResult = {
+              ok: true,
+              createdCount: createdList.length,
+              tasks: createdList,
+              researchQueued: enqueueResearch,
+            };
           }
         }
 
